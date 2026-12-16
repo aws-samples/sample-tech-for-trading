@@ -33,6 +33,9 @@ def generate_trading_strategy(query: str) -> str:
         Complete Backtrader strategy Python code ready for backtesting
     """
 
+    # Keep the strategy description so the backtest record saved to memory includes it
+    config._last_strategy_description = query
+
     agent_name = "🧠 STRATEGY GENERATOR AGENT"
     print("\n" + "="*50)
     print(agent_name)

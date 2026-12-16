@@ -5,7 +5,8 @@ Two strategy sources, one workflow:
 - Research paper PDF: pypdf extracts text, an extractor agent derives the
   trading idea, then the same 4-step quant workflow runs:
   strategy generation -> market data -> backtest -> results summary
-Also serves chat mode for analyzing historical backtests.
+The same agent also chats about historical backtests and lessons learned, using
+AgentCore Memory as one shared workspace (actor "Quant", one session per day).
 """
 
 import base64
@@ -16,18 +17,24 @@ import os
 from bedrock_agentcore import BedrockAgentCoreApp
 import config
 from tools import (
-    fetch_market_data_via_gateway,
     generate_trading_strategy,
     run_backtest,
     create_results_summary,
-    get_backtest_history
+    get_backtest_history,
+    save_lesson
+)
+from tools.gateway_mcp import (
+    get_gateway_mcp_client,
+    MarketDataCaptureHook,
+    MARKET_DATA_TOOL,
 )
 
 # Initialize the AgentCore app (lightweight)
 app = BedrockAgentCoreApp()
 
-# Idea extraction agent (lazy initialized)
+# Idea extraction agent and shared model (lazy initialized)
 _extractor_agent = None
+_quant_model = None
 
 # Cap paper text sent to the LLM (roughly 15k tokens)
 MAX_PAPER_CHARS = 60000
@@ -93,7 +100,7 @@ def _ensure_initialized():
     Lazy initialization of heavy resources.
     Called on first invoke() to defer expensive operations.
     """
-    global _extractor_agent
+    global _extractor_agent, _quant_model
 
     if config._initialized:
         return
@@ -145,22 +152,31 @@ Rules for buy_conditions / sell_conditions:
 - Keep each condition under 300 characters."""
     )
 
-    config._quant_agent = Agent(
-        model=_quant_model,
-        system_prompt="""You are the Quant Backtesting Agent. When you receive ANY request, you MUST automatically execute ALL 4 steps in this EXACT sequence:
+    print("✅ Lazy initialization complete")
+
+
+QUANT_SYSTEM_PROMPT = f"""You are the Quant Backtesting Agent. You either RUN a backtest or CHAT about past backtests.
+
+Shared memory: every past backtest (strategy description, generated code, trades, performance)
+and every lesson learned is stored in a shared workspace. Use get_backtest_history to look them up.
+
+== BACKTEST REQUESTS ==
+A request is a backtest request when it contains a strategy to test (a JSON strategy config, or
+buy/sell rules) or explicitly asks to run/backtest a strategy. Then you MUST execute ALL 4 steps
+in this EXACT sequence:
 
 STEP 1: ALWAYS call generate_trading_strategy first
 - Use the user's request to create a JSON strategy format
 - If no specific strategy is provided, create a default EMA crossover strategy for AMZN
 - Pass the JSON strategy to generate_trading_strategy tool
 
-STEP 2: ALWAYS call fetch_market_data_via_gateway
+STEP 2: ALWAYS call {MARKET_DATA_TOOL}
 - Use the symbol from the strategy (default to AMZN if not specified)
 - IMPORTANT: Parse the backtest_window field (e.g. "10Y", "5Y", "1Y", "6M", "3M", "1M") and convert it to start_date and end_date:
   - end_date = today's date in YYYY-MM-DD format
   - start_date = end_date minus the backtest_window duration (e.g. "10Y" means 10 years ago, "6M" means 6 months ago)
   - Set limit to the approximate number of trading days: 1M=21, 3M=63, 6M=126, 1Y=252, 2Y=504, 5Y=1260, 10Y=2520, 20Y=5040
-- Call fetch_market_data_via_gateway with symbol, start_date, end_date, and limit
+- Call {MARKET_DATA_TOOL} with symbol, start_date, end_date, and limit
 
 STEP 3: ALWAYS call run_backtest
 - Use the strategy code from Step 1 and market data from Step 2
@@ -172,62 +188,83 @@ STEP 4: ALWAYS call create_results_summary
 - Call create_results_summary to format the final results
 - Output the JSON from create_results_summary direct to users
 
-CRITICAL RULES:
-- Execute ALL 4 steps in sequence for EVERY request
-- WAIT for each tool to complete before calling the next tool
+BACKTEST RULES:
+- Execute ALL 4 steps in sequence; WAIT for each tool to complete before calling the next
 - Do NOT call multiple tools simultaneously
 - Do NOT ask for clarification - proceed with defaults AMZN 1-year if information is missing
 - Do NOT explain what you're going to do - just DO all 4 steps
-- Complete the entire workflow automatically and synchronously
 - Output the JSON output directly from create_results_summary to users
-- FAILURE HANDLING: if fetch_market_data_via_gateway returns a message starting with "❌ MARKET DATA FETCH FAILED",
+- FAILURE HANDLING: if {MARKET_DATA_TOOL} returns a message starting with "❌ MARKET DATA FETCH FAILED",
   STOP immediately. Do NOT retry, do NOT call run_backtest, create_results_summary or get_backtest_history,
-  and do NOT substitute historical results. Respond with exactly one line: BACKTEST_FAILED: <the error message> """,
-        tools=[
-            fetch_market_data_via_gateway,
+  and do NOT substitute historical results. Respond with exactly one line: BACKTEST_FAILED: <the error message>
+
+== CHAT REQUESTS ==
+Any other message (questions about past backtests, comparisons, improvement ideas, lessons) is a chat:
+1. Call get_backtest_history to retrieve relevant runs and saved lessons (use symbol and/or query to narrow down)
+2. Answer quantitatively: reference specific metrics, trades, strategy rules and code
+3. Identify strengths and weaknesses (risk-adjusted returns, drawdowns, consistency) and suggest concrete improvements
+4. When the user states a lesson learned or asks you to remember an insight, call save_lesson with a
+   concise lesson, plus the symbol and strategy name when known
+5. If no history exists, say so and suggest running a backtest first
+Do NOT run the 4 backtest steps for a chat unless the user explicitly asks to run a backtest.
+Be concise but thorough; prioritize actionable insights."""
+
+# One memory-enabled agent per shared daily session (all users share the workspace)
+_agents = {}
+
+
+def get_quant_agent():
+    """Return the quant agent bound to today's shared memory session."""
+    from strands import Agent
+    from bedrock_agentcore.memory.integrations.strands.config import AgentCoreMemoryConfig, RetrievalConfig
+    from bedrock_agentcore.memory.integrations.strands.session_manager import AgentCoreMemorySessionManager
+
+    session_id = config.current_session_id()
+    if session_id not in _agents:
+        _agents.clear()  # day rolled over: drop yesterday's agent
+        config._session_id = session_id  # backtest records / lessons go to the same session
+        memory_config = AgentCoreMemoryConfig(
+            memory_id=config._memory_id,
+            session_id=session_id,
+            actor_id=config._actor_id,
+            # Long-term (semantic) backtest memories from all sessions, added as context
+            retrieval_config={"/backtests/{actorId}": RetrievalConfig(top_k=5, relevance_score=0.3)},
+            # Old tool calls/results (code, trades) are large; full records come from get_backtest_history
+            filter_restored_tool_context=True,
+        )
+        tools = [
             generate_trading_strategy,
             run_backtest,
             create_results_summary,
-            get_backtest_history
+            get_backtest_history,
+            save_lesson
         ]
-    )
-
-    # Create chat mode agent for analyzing historical backtests
-    config._chat_agent = Agent(
-        model=_quant_model,
-        system_prompt="""You are the Quant Research Assistant. You help quants analyze their historical backtesting results and suggest strategy improvements.
-
-You have access to the get_backtest_history tool which retrieves past backtest records including:
-- Strategy description (plain English)
-- Generated strategy code (Backtrader Python code)
-- Trade records (entry/exit dates, prices, P&L)
-- Performance metrics (Sharpe ratio, max drawdown, total return, win rate)
-
-When users ask about their strategies:
-1. Use get_backtest_history to retrieve relevant historical runs
-2. Analyze patterns across multiple backtests
-3. Identify strengths and weaknesses (focus on risk-adjusted returns, drawdowns, consistency)
-4. Suggest specific improvements with rationale (e.g., parameter adjustments, risk management, position sizing)
-5. Compare performance across different strategies/parameters when applicable
-
-Be quantitative in your analysis. Reference specific metrics and trades. When suggesting improvements, explain the expected impact on risk-adjusted returns.
-
-If no historical data is found, inform the user that no backtest history exists yet and suggest running a backtest first.
-
-Always be concise but thorough. Prioritize actionable insights over generic advice.""",
-        tools=[get_backtest_history]
-    )
-
-    print("✅ Lazy initialization complete")
+        # Market data comes from the AgentCore Gateway through a standard MCP client
+        mcp_client = get_gateway_mcp_client()
+        if mcp_client:
+            tools.append(mcp_client)
+        else:
+            print("⚠️ Gateway MCP client not configured: market data tool unavailable")
+        _agents[session_id] = Agent(
+            model=_quant_model,
+            session_manager=AgentCoreMemorySessionManager(memory_config, region_name=config._region_name),
+            system_prompt=QUANT_SYSTEM_PROMPT,
+            tools=tools,
+            hooks=[MarketDataCaptureHook()]
+        )
+        print(f"🧠 Quant agent bound to memory session {session_id}")
+    return _agents[session_id]
 
 
-def _run_quant_workflow(prompt: str) -> dict:
+def _run_quant_workflow(prompt: str, paper: dict = None) -> dict:
     """Run the 4-step quant workflow and collect structured results."""
     # Reset before each run
     config._generated_strategy_code = None
     config._last_backtest_result = None
+    config._last_strategy_description = None
+    config._current_paper = paper
 
-    result = config._quant_agent(prompt)
+    result = get_quant_agent()(prompt)
 
     # A backtest must have actually run in THIS request. If run_backtest never
     # produced a result (e.g. market data fetch failed), return an explicit
@@ -304,8 +341,8 @@ def invoke(payload, context=None):
         mode = payload.get("mode", "backtest")
 
         if mode == "chat":
-            print("💬 Chat mode: Using chat agent for historical analysis")
-            result = config._chat_agent(payload.get("prompt"))
+            print("💬 Chat mode: quant agent with shared memory")
+            result = get_quant_agent()(payload.get("prompt"))
             return {"result": result.message}
 
         pdf_base64 = payload.get("pdf_base64")
@@ -336,7 +373,7 @@ def invoke(payload, context=None):
         strategy_config = {k: v for k, v in idea.items() if k != "paper_summary"}
         prompt = f"how is the strategy performance: {json.dumps(strategy_config)}"
 
-        response = _run_quant_workflow(prompt)
+        response = _run_quant_workflow(prompt, paper={"name": paper_name, "summary": idea.get("paper_summary")})
         response["extracted_strategy"] = idea
         return response
 
