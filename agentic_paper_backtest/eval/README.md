@@ -67,8 +67,9 @@ Spans appear in `aws/spans` a minute or two after the invocation completes.
 ## What the custom evaluators check
 
 The orchestrator must run 4 tools in strict order (see the system prompt in
-`paper_quant_agent.py`): `generate_trading_strategy` → `fetch_market_data_via_gateway`
-→ `run_backtest` → `create_results_summary`. Each evaluator targets one failure mode
+`paper_quant_agent.py`): `generate_trading_strategy` → `market-data-lambda-target___get_market_data`
+→ `run_backtest` → `create_results_summary`. (`market-data-lambda-target___get_market_data`
+is the AgentCore Gateway MCP tool, loaded via MCPClient with Cognito client_credentials.) Each evaluator targets one failure mode
 we care about:
 
 1. **workflow-completeness** (0–4): did the orchestration actually happen as designed?

@@ -38,7 +38,7 @@ done
   -e Builtin.Helpfulness \
   -e Builtin.ToolSelectionAccuracy \
   $CUSTOM_ARGS \
-  -A "The agent executed all 4 steps in order: generate_trading_strategy, fetch_market_data_via_gateway, run_backtest, create_results_summary" \
+  -A "The agent executed all 4 steps in order: generate_trading_strategy, market-data-lambda-target___get_market_data, run_backtest, create_results_summary" \
   -A "The final response contains backtest performance metrics including total return and max drawdown" \
   -o "$OUTPUT"
 

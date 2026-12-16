@@ -30,12 +30,14 @@ mcp = FastMCP("paper-quant-backtest", host="0.0.0.0", port=8000, stateless_http=
 MAX_PDF_BYTES = 15 * 1024 * 1024
 
 
-def _run_workflow(strategy_config: dict) -> dict:
+def _run_workflow(strategy_config: dict, paper: dict = None) -> dict:
     """Drive the shared 4-step workflow agent and collect structured results."""
     config._generated_strategy_code = None
     config._last_backtest_result = None
+    config._last_strategy_description = None
+    config._current_paper = paper
 
-    result = config._quant_agent(f"how is the strategy performance: {json.dumps(strategy_config)}")
+    result = quant_agent.get_quant_agent()(f"how is the strategy performance: {json.dumps(strategy_config)}")
 
     response = {
         "summary": str(result),
@@ -168,7 +170,8 @@ def run_paper_backtest(
         paper_text, stock_symbol, backtest_window, max_positions, stop_loss, take_profit)
 
     strategy_config = {k: v for k, v in idea.items() if k != "paper_summary"}
-    response = _run_workflow(strategy_config)
+    response = _run_workflow(strategy_config,
+                             paper={"name": pdf_url or "uploaded PDF", "summary": idea.get("paper_summary")})
     response["extracted_strategy"] = idea
     return json.dumps(response, default=str)
 

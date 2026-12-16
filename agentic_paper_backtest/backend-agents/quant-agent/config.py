@@ -30,11 +30,11 @@ _agentcore_runtime_client = None
 _memory_client = None
 _memory_id = None
 _session_id = None
-_quant_agent = None
-_chat_agent = None  # Chat mode agent for analyzing historical backtests
 _region_name = None
 _generated_strategy_code = None
 _last_backtest_result = None  # Store last backtest result directly (trades, trade_summary)
+_last_strategy_description = None  # Strategy JSON passed to the strategy generator in this run
+_current_paper = None  # {"name", "summary"} when the run came from a research paper
 _stored_market_data = {}
 _actor_id = "Quant"
 _strategy_generator_version = "unknown"  # Track strategy generator version
@@ -91,6 +91,8 @@ def save_backtest_results_to_memory_sync(results: Dict[str, Any], strategy_code:
             },
             'trade_summary': results.get('trade_summary', {}),
             'trades': results.get('trades', []),
+            'strategy_description': _last_strategy_description,
+            'paper': _current_paper,
             'strategy_code': strategy_code
         }
 
@@ -170,6 +172,11 @@ def get_backtest_results_from_memory(symbol: str = None) -> Dict[str, Any]:
         return None
 
 
+def current_session_id() -> str:
+    """Shared workspace session for today, e.g. quant_session_20261216."""
+    return f"quant_session_{datetime.now().strftime('%Y%m%d')}"
+
+
 def initialize_clients():
     """
     Initialize AWS clients and AgentCore Memory.
@@ -195,11 +202,12 @@ def initialize_clients():
     # Create memory client
     _memory_client = MemoryClient(region_name=_region_name)
 
-    # Get memory ID (makes API call)
-    _memory_id = get_memory_id_by_name("quant_agent")
+    # Memory ID: explicit QUANT_MEMORY_ID wins; otherwise look up by name prefix (makes API call)
+    _memory_id = os.getenv('QUANT_MEMORY_ID') or get_memory_id_by_name("quant_agent")
+    print(f"🧠 Memory ID: {_memory_id}")
 
-    # Generate session ID
-    _session_id = f"quant_session_{datetime.now().strftime('%Y%m%d')}"
+    # One shared workspace session per day (all users share actor "Quant")
+    _session_id = current_session_id()
     print(f"🔑 Session ID: {_session_id}")
 
     _initialized = True

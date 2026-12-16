@@ -8,6 +8,9 @@ Two complementary paths:
    memory resource.
 2. Raw events (short-term): list_events() across ALL sessions of the actor — returns
    the full structured records (all input parameters, trades, performance metrics).
+
+Lessons learned are saved as "Lesson learned:" events (save_lesson) in the same
+shared workspace and returned alongside backtest records.
 """
 
 import json
@@ -51,12 +54,62 @@ def _parse_backtest_records(events_list, symbol=None, limit=10):
     return records
 
 
+def _parse_lessons(events_list, symbol=None):
+    """Extract 'Lesson learned:' records from memory events (most recent first)."""
+    lessons = []
+    for event in reversed(events_list):
+        for msg in event.get('payload', event.get('messages', [])):
+            content = _extract_text(msg)
+            if content.startswith('Lesson learned:'):
+                try:
+                    lesson = json.loads(content.split('Lesson learned:', 1)[1].strip())
+                except json.JSONDecodeError:
+                    continue
+                if symbol and (lesson.get('symbol') or '').upper() not in ('', symbol.upper()):
+                    continue
+                lessons.append(lesson)
+    return lessons
+
+
+@tool
+def save_lesson(lesson: str, symbol: str = None, strategy_name: str = None) -> dict:
+    """
+    Save a lesson learned to the shared workspace memory so it can be recalled
+    in future conversations (e.g. "momentum entries on AMZN need a volume filter").
+    Use when the user asks to remember a lesson or insight.
+
+    Args:
+        lesson: The lesson learned, in one or two sentences
+        symbol: Optional stock symbol the lesson applies to (e.g. AMZN)
+        strategy_name: Optional strategy name the lesson came from
+
+    Returns:
+        The saved lesson record
+    """
+    from datetime import datetime
+    record = {
+        'timestamp': datetime.now().isoformat(),
+        'lesson': lesson,
+        'symbol': symbol.upper() if symbol else None,
+        'strategy_name': strategy_name,
+    }
+    config._memory_client.create_event(
+        memory_id=config._memory_id,
+        actor_id=config._actor_id,
+        session_id=config._session_id,
+        messages=[(f"Lesson learned: {json.dumps(record)}", "ASSISTANT")]
+    )
+    print(f"🎓 Lesson saved to AgentCore Memory: {lesson[:80]}")
+    return {'saved': True, 'lesson': record}
+
+
 @tool
 def get_backtest_history(symbol: str = None, limit: int = 10, query: str = None) -> dict:
     """
-    Retrieve historical backtest results from AgentCore Memory across ALL past
-    sessions. Returns full records: strategy config, generated code, trades, and
-    performance metrics (total return, Sharpe, drawdown, win rate).
+    Retrieve historical backtest results and lessons learned from AgentCore Memory
+    across ALL past sessions. Returns full records: strategy description, generated
+    code, trades, and performance metrics (total return, Sharpe, drawdown, win rate),
+    plus saved lessons.
 
     Args:
         symbol: Optional stock symbol to filter by (e.g., AMZN, AAPL)
@@ -67,7 +120,7 @@ def get_backtest_history(symbol: str = None, limit: int = 10, query: str = None)
     Returns:
         Historical backtest records plus any semantic long-term memories matched
     """
-    result = {'records': [], 'count': 0, 'semantic_memories': []}
+    result = {'records': [], 'count': 0, 'lessons': [], 'semantic_memories': []}
 
     # --- Path 1: semantic long-term memory (cross-session by design) ---
     if query:
@@ -109,7 +162,7 @@ def get_backtest_history(symbol: str = None, limit: int = 10, query: str = None)
             session_ids = [config._session_id]
 
         print(f"📖 Scanning {len(session_ids)} session(s) for backtest records...")
-        records = []
+        records, lessons = [], []
         # Newest sessions first (ids are date-based: quant_session_YYYYMMDD)
         for sid in sorted(session_ids, reverse=True):
             events = config._memory_client.list_events(
@@ -118,14 +171,15 @@ def get_backtest_history(symbol: str = None, limit: int = 10, query: str = None)
                 session_id=sid
             )
             events_list = events.get('events', []) if isinstance(events, dict) else (events or [])
-            records.extend(_parse_backtest_records(events_list, symbol=symbol,
-                                                   limit=limit - len(records)))
-            if len(records) >= limit:
-                break
+            lessons.extend(_parse_lessons(events_list, symbol=symbol))
+            if len(records) < limit:
+                records.extend(_parse_backtest_records(events_list, symbol=symbol,
+                                                       limit=limit - len(records)))
 
         result['records'] = records
         result['count'] = len(records)
-        print(f"✅ Found {len(records)} backtest records across sessions")
+        result['lessons'] = lessons
+        print(f"✅ Found {len(records)} backtest records and {len(lessons)} lessons across sessions")
 
     except Exception as e:
         print(f"❌ Failed to retrieve backtest history: {e}")
